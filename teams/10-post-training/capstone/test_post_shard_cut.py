@@ -337,3 +337,137 @@ def test_the_command_line_passes_the_dictionary_folder_to_the_marker_check(tmp_p
     with pytest.raises(SystemExit, match=r"differ from the dictionary's tokenizer_p1536.json"):
         cut.main(["--records", str(a), "--out", str(tmp_path / "out"), "--dictionary-sha256", D, "--encoder-sha256", E, "--dictionary", str(dic)])
     assert not (tmp_path / "out").exists() and not (tmp_path / "out.tmp").exists()
+
+
+
+# ---------------------------------------------------------------- --workers: the same cut, the records parsed and checked in worker processes
+
+def _tree(folder):
+    return {f.name: ps.sha256_file(f) for f in sorted(Path(folder).iterdir())}
+
+
+def _mixed(native_standin, tmp_path):
+    """Three files of one release: valid rows, an invalid record, a repeated id, a valid record with no target, a gzip file; several shards at max_tokens=300."""
+    d, codec = native_standin
+    rows = nat.records(codec, 12, "train")
+    broken = copy.deepcopy(rows[1])
+    broken["loss_mask"][-3] ^= 1
+    quiet = copy.deepcopy(rows[2])
+    quiet["id"] = "train/quiet"
+    for t in quiet["turns"]:
+        t["train"] = False
+    quiet.update(loss_mask=[0] * len(quiet["loss_mask"]), train_turns=[])
+    quiet["content_sha256"] = nat.g10._native().content_hash(quiet)
+    a = _write(tmp_path / "a.jsonl", [rows[0], broken, rows[2], rows[3], copy.deepcopy(rows[0])])
+    b = _write(tmp_path / "b.jsonl.gz", [rows[4], quiet, rows[5], rows[6]], gz=True)
+    c = _write(tmp_path / "c.jsonl", [rows[7], rows[8], copy.deepcopy(rows[8]), rows[9], rows[10], rows[11]])
+    return rows, [a, b, c]
+
+
+@pytest.mark.parametrize("lines", [1, 2, 3])
+@pytest.mark.parametrize("workers", [1, 2, 3])
+def test_workers_give_byte_for_byte_the_same_shards_and_release_for_any_batch_size(tmp_path, native_standin, monkeypatch, workers, lines):
+    rows, files = _mixed(native_standin, tmp_path)
+    reference = _cut(files, tmp_path / "ref", max_tokens=300)                          # one process, one batch per 1,024 lines
+    assert reference["records_in"] == 15 and {x["reason"] for x in reference["left_out"]} == {"invalid_record", "duplicate_id", "zero_targets"}
+    assert len(reference["shards"]) > 1
+    monkeypatch.setattr(cut, "BATCH_LINES", lines)                                     # batches of 1, 2, 3 lines: every kind of record falls on a batch edge
+    rel = _cut(files, tmp_path / "out", max_tokens=300, workers=workers)
+    assert rel == reference and _tree(tmp_path / "out") == _tree(tmp_path / "ref")
+
+
+def test_the_first_bad_record_in_file_order_stops_the_run_with_the_same_words_for_any_number_of_workers(tmp_path, native_standin, monkeypatch):
+    d, codec = native_standin
+    rows = nat.records(codec, 8, "train")
+    monkeypatch.setattr(cut, "BATCH_LINES", 1)                                          # every line is its own batch, so the cases below sit in different workers
+    text = [json.dumps(r) + "\n" for r in rows]
+    nocodec = copy.deepcopy(rows[3])
+    del nocodec["provenance"]["codec"]
+    other_vocab = copy.deepcopy(rows[5])
+    other_vocab["provenance"]["codec"]["vocab_size"] += 1
+    other_enc = copy.deepcopy(rows[6])
+    other_enc["provenance"]["codec"]["encoder_sha256"] = "2" * 64
+    cases = {
+        "not JSON in the second file": ([text[0], text[1]], [text[2], "{oops\n", text[3]], r"b\.jsonl line 2: not JSON"),
+        "not an object": ([text[0]], [text[1], "[1, 2]\n"], r"b\.jsonl line 2: a record must be a JSON object"),
+        "no codec provenance": ([text[0]], [text[1], json.dumps(nocodec) + "\n"], r"b\.jsonl line 2: the record has no codec provenance"),
+        "other encoder": ([text[0]], [text[1], text[2], json.dumps(other_enc) + "\n"], r"b\.jsonl line 3: the record was made with another dictionary or encoder"),
+        "other vocabulary": ([text[0], text[1]], [json.dumps(other_vocab) + "\n"], r"b\.jsonl line 1: the vocabulary size or the markers differ from the first record's"),
+        "two bad records: the earlier one wins": ([text[0]], [text[1], "{oops\n", json.dumps(other_vocab) + "\n"], r"b\.jsonl line 2: not JSON"),
+        "bad record in the first file, another in the second": ([text[0], json.dumps(other_vocab) + "\n"], ["{oops\n"], r"a\.jsonl line 2: the vocabulary size"),
+    }
+    for label, (first, second, message) in cases.items():
+        a, b = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+        a.write_text("".join(first), encoding="utf-8")
+        b.write_text("".join(second), encoding="utf-8")
+        words = []
+        for workers in (1, 2, 3):
+            with pytest.raises(cut.CutError, match=message) as info:
+                _cut([a, b], tmp_path / f"o-{workers}", workers=workers)
+            words.append(str(info.value))
+            assert not (tmp_path / f"o-{workers}").exists() and not (tmp_path / f"o-{workers}.tmp").exists(), label
+        assert len(set(words)) == 1, (label, words)
+
+
+def test_a_file_that_cannot_be_read_stops_the_run_after_the_lines_before_it_in_every_mode(tmp_path, native_standin, monkeypatch):
+    d, codec = native_standin
+    rows = nat.records(codec, 4, "train")
+    good = gzip.compress(("".join(json.dumps(r) + "\n" for r in rows)).encode("utf-8"))
+    broken = tmp_path / "t.jsonl.gz"
+    broken.write_bytes(good[:-20])                                                      # the gzip stream is cut short: a read error after the last complete lines
+    monkeypatch.setattr(cut, "BATCH_LINES", 1)
+    errors = []
+    for workers in (1, 3):
+        with pytest.raises(EOFError) as info:
+            _cut([broken], tmp_path / f"o-{workers}", workers=workers)
+        errors.append((type(info.value), str(info.value)))
+        assert not (tmp_path / f"o-{workers}.tmp").exists()
+    assert errors[0] == errors[1]
+    bad_first = copy.deepcopy(rows[0])
+    bad_first["provenance"]["codec"]["encoder_sha256"] = "2" * 64
+    cut_short = tmp_path / "u.jsonl.gz"
+    cut_short.write_bytes(gzip.compress(("".join(json.dumps(r) + "\n" for r in [bad_first, *rows[1:]])).encode("utf-8"))[:-20])
+    monkeypatch.setattr(cut, "BATCH_LINES", 1000)                                       # the lines before the read error are still in a half-filled batch when it happens
+    for workers in (1, 3):
+        with pytest.raises(cut.CutError, match="another dictionary or encoder"):          # the bad first record comes before the read error
+            _cut([cut_short], tmp_path / f"p-{workers}", workers=workers)
+
+
+def test_workers_that_cannot_be_right_are_refused_and_a_stopped_run_leaves_no_worker_behind(tmp_path, native_standin):
+    import multiprocessing
+    d, codec = native_standin
+    rows = nat.records(codec, 3, "train")
+    a = _write(tmp_path / "a.jsonl", rows)
+    for bad in (0, -1, True, 2.5, "3"):
+        with pytest.raises(cut.CutError, match="--workers must be a positive integer"):
+            _cut([a], tmp_path / "o", workers=bad)
+    b = tmp_path / "b.jsonl"
+    b.write_text(json.dumps(rows[0]) + "\n{oops\n", encoding="utf-8")
+    with pytest.raises(cut.CutError, match="not JSON"):
+        _cut([b], tmp_path / "o", workers=3)
+    assert multiprocessing.active_children() == [] and not (tmp_path / "o.tmp").exists()
+
+
+def test_the_command_line_takes_workers_and_defaults_to_one(tmp_path, native_standin, monkeypatch):
+    d, codec = native_standin
+    rows = nat.records(codec, 6, "train")
+    a = _write(tmp_path / "a.jsonl", rows)
+    code = cut.main(["--records", str(a), "--out", str(tmp_path / "o"), "--dictionary-sha256", D, "--encoder-sha256", E, "--tokenizer-sha256", TOK, "--workers", "2"])
+    assert code == 0 and len(ps.list_shards(tmp_path / "o")) == 1
+    seen = []
+    real = cut.cut_records
+    monkeypatch.setattr(cut, "cut_records", lambda *a, **k: seen.append(k.get("workers")) or real(*a, **k))
+    cut.main(["--records", str(a), "--out", str(tmp_path / "p"), "--dictionary-sha256", D, "--encoder-sha256", E, "--tokenizer-sha256", TOK])
+    assert seen == [1]
+
+
+def test_prepare_returns_one_tuple_per_line_with_the_codec_only_when_it_changes_and_stops_at_the_first_bad_line(native_standin):
+    d, codec = native_standin
+    rows = nat.records(codec, 3, "train")
+    pins = {"dictionary_sha256": D, "encoder_sha256": E}
+    batch = [(1, json.dumps(rows[0])), (2, json.dumps(rows[1])), (5, "{oops"), (6, json.dumps(rows[2]))]
+    out = cut._prepare("f.jsonl", batch, pins)
+    assert [t[0] for t in out] == ["rec", "rec", "stop"] and out[2] == ("stop", "f.jsonl line 5: not JSON")          # the line after the bad one is not read
+    first, second = out[0], out[1]
+    assert first[2] == (codec.provenance["vocab_size"], codec.provenance["markers"]) and second[2] is None             # the same codec as the line before: not repeated
+    assert first[3] == rows[0]["id"] and first[4] is None and first[6] == len(rows[0]["input_ids"]) + 1 and set(first[5]) == set(cut.DOC_KEYS)

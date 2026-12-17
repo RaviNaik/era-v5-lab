@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -88,7 +91,7 @@ def _args(tmp_path, sets="set-a,set-b", **over):
     dic = tmp_path / "dic"
     dic.mkdir(exist_ok=True)
     kw = dict(sets=sets, work=str(tmp_path / "w"), dictionary_dir=str(dic), encoder=str(tmp_path / "enc"), expect_dictionary_sha=D, expect_encoder_sha=E,
-              revisions_json=None, local_root=None, max_rows=None, budget_gb=None, global_budget_gb=None, max_tokens=400, name="post", adopt_records=False)
+              revisions_json=None, local_root=None, max_rows=None, budget_gb=None, global_budget_gb=None, max_tokens=400, name="post", adopt_records=False, workers=1, threads=None, cut_workers=1)
     kw.update(over)
     return type("A", (), kw)()
 
@@ -346,3 +349,167 @@ def test_the_cut_checks_the_markers_against_the_dictionary_folder_and_leaves_no_
     man = json.loads((Path(a.work) / pp.MANIFEST_FILE).read_text(encoding="utf-8"))
     assert "differ from the dictionary's tokenizer_p1536.json" in man["result"] and man["result"].startswith("not cut")
     assert not (tmp_path / "w" / "shards" / "post").exists() and not (tmp_path / "w" / "shards" / "post.tmp").exists()
+
+
+
+# ---------------------------------------------------------------- --workers: several sets converted at the same time
+
+class Overlap:
+    """Wraps the fake converter: counts how many conversions are inside it at once, and can make them wait for each other (a barrier)."""
+
+    def __init__(self, inner, together=None, slow=()):
+        self.codec = inner.codec                                      # _run builds the dictionary folder from it
+        self.inner, self.together, self.slow = inner, threading.Barrier(together, timeout=15) if together else None, set(slow)
+        self.lock, self.now, self.peak = threading.Lock(), 0, 0
+
+    def __call__(self, cmd, **kwargs):
+        with self.lock:
+            self.now += 1
+            self.peak = max(self.peak, self.now)
+        try:
+            if self.together:
+                self.together.wait()                                  # every conversion of the group is inside at once, or this raises
+            if cmd[cmd.index("--set") + 1] in self.slow:
+                time.sleep(0.3)                                       # a set that finishes last although it was asked for first
+            return self.inner(cmd, **kwargs)
+        finally:
+            with self.lock:
+                self.now -= 1
+
+
+SETS3 = "set-a,set-b,set-c"
+ROOM = dict(budget_gb=1, global_budget_gb=100)      # three sets at once fit the budgets the way the guard counts them
+
+
+@pytest.fixture
+def plenty_of_disk(monkeypatch):
+    monkeypatch.setattr(pp.shutil, "disk_usage", lambda p: type("U", (), {"free": 500 * 2**30})())
+
+
+def _sub(tmp_path, name):
+    folder = tmp_path / name
+    folder.mkdir()
+    return folder
+
+
+def _release_files(man):
+    folder = Path(man["release"]["folder"])
+    return {f.name: ps.sha256_file(f) for f in sorted(folder.iterdir())}
+
+
+def test_workers_convert_the_sets_at_the_same_time_and_one_worker_never_overlaps(tmp_path, conv, monkeypatch, plenty_of_disk):
+    seen = Overlap(conv, together=3)
+    code, man = _run(_sub(tmp_path, "par"), seen, monkeypatch, sets=SETS3, workers=3, **ROOM)
+    assert code == 0 and man["result"] == "cut" and seen.peak == 3                       # the barrier of 3 was passed: all three were converting together
+    one = Overlap(FakeConverter(conv.codec))
+    code, man = _run(_sub(tmp_path, "one"), one, monkeypatch, sets=SETS3, workers=1)
+    assert code == 0 and one.peak == 1
+
+
+def test_workers_give_the_same_manifest_order_and_shard_bytes_as_one_worker(tmp_path, conv, monkeypatch, plenty_of_disk):
+    _, seq = _run(_sub(tmp_path, "seq"), FakeConverter(conv.codec), monkeypatch, sets=SETS3, workers=1)
+    slow = Overlap(FakeConverter(conv.codec), slow={"set-a"})                           # set-a finishes last
+    _, par = _run(_sub(tmp_path, "par"), slow, monkeypatch, sets=SETS3, workers=3, **ROOM)
+    assert [e["set"] for e in par["sets"]] == ["set-a", "set-b", "set-c"]                  # the order of --sets, not of finishing
+    strip = lambda m: [{k: v for k, v in e.items() if k != "convert_s"} for e in m["sets"]]        # noqa: E731
+    assert strip(par) == strip(seq)
+    assert par["release"]["release_manifest_sha256"] == seq["release"]["release_manifest_sha256"] and _release_files(par) == _release_files(seq)
+    ids = [r["id"] for r in ps.read_rows(Path(par["release"]["folder"]), expect_dictionary_sha256=D, expect_encoder_sha256=E, expect_vocab_size=nat.VALID)]
+    assert ids == [f"{s}/{i}" for s in ("set-a", "set-b", "set-c") for i in range(6)]
+
+
+def test_more_workers_than_sets_run_every_set_once_and_a_failed_set_is_named_without_stopping_the_others(tmp_path, conv, monkeypatch, plenty_of_disk):
+    conv.fail.add("set-b")
+    seen = Overlap(conv)
+    code, man = _run(tmp_path, seen, monkeypatch, sets=SETS3, workers=8, **ROOM)
+    assert code == 1 and sorted(conv.calls) == ["set-a", "set-b", "set-c"]
+    assert [(e["set"], e["status"]) for e in man["sets"]] == [("set-a", "converted"), ("set-b", "failed"), ("set-c", "converted")]
+    assert man["result"] == "not cut: 1 set(s) failed: set-b" and man["release"] is None
+
+
+def test_a_rerun_with_workers_converts_nothing(tmp_path, conv, monkeypatch, plenty_of_disk):
+    _run(tmp_path, conv, monkeypatch, sets=SETS3, workers=3, **ROOM)
+    conv.calls.clear()
+    code, man = _run(tmp_path, conv, monkeypatch, sets=SETS3, workers=3, **ROOM)
+    assert code == 0 and conv.calls == [] and {e["status"] for e in man["sets"]} == {"reused"} and man["release"]["reused"] is True
+
+
+def test_workers_that_cannot_be_right_are_refused_before_anything_runs(tmp_path, conv, monkeypatch):
+    for bad in (0, -1, True, 2.5, "3"):
+        with pytest.raises(pp.PipelineError, match="--workers must be a positive integer"):
+            _run(tmp_path, conv, monkeypatch, workers=bad)
+    with pytest.raises(pp.PipelineError, match="--threads must be at least 1"):
+        _run(tmp_path, conv, monkeypatch, threads=0)
+    assert conv.calls == []
+
+
+def test_workers_are_refused_when_their_budgets_pass_the_global_budget_or_the_free_disk(tmp_path, conv, monkeypatch):
+    with pytest.raises(pp.PipelineError, match=r"3 sets at once, each up to its 30 GiB budget: 90 GiB is over the 80 GiB global budget"):
+        _run(tmp_path, conv, monkeypatch, sets=SETS3, workers=3)                           # the converter's own defaults: 3 x 30 > 80
+    with pytest.raises(pp.PipelineError, match=r"4 GiB budget: 12 GiB is over the 10 GiB global budget"):
+        _run(tmp_path, conv, monkeypatch, sets=SETS3, workers=3, budget_gb=4, global_budget_gb=10)
+    monkeypatch.setattr(pp.shutil, "disk_usage", lambda p: type("U", (), {"free": 40 * 2**30})())
+    with pytest.raises(pp.PipelineError, match=r"needs 110 GiB free under .*, and 40 GiB are free"):
+        _run(tmp_path, conv, monkeypatch, sets=SETS3, workers=3, budget_gb=30, global_budget_gb=100)
+    assert conv.calls == []
+    monkeypatch.setattr(pp.shutil, "disk_usage", lambda p: type("U", (), {"free": 100 * 2**30})())              # room for the budgets (90) but not for the reserve (20)
+    with pytest.raises(pp.PipelineError, match=r"needs 110 GiB free under .*, and 100 GiB are free"):
+        _run(tmp_path, conv, monkeypatch, sets=SETS3, workers=3, budget_gb=30, global_budget_gb=100)
+    assert conv.calls == []
+    monkeypatch.setattr(pp.shutil, "disk_usage", lambda p: type("U", (), {"free": 500 * 2**30})())
+    code, man = _run(tmp_path, conv, monkeypatch, sets=SETS3, workers=3, budget_gb=30, global_budget_gb=100)
+    assert code == 0 and man["result"] == "cut"
+    monkeypatch.setattr(pp.shutil, "disk_usage", lambda p: type("U", (), {"free": 110 * 2**30})())              # exactly 3 x 30 + 20 GiB: enough
+    code, man = _run(_sub(tmp_path, "exact"), FakeConverter(conv.codec), monkeypatch, sets=SETS3, workers=3, budget_gb=30, global_budget_gb=90)
+    assert code == 0                                                                    # and 3 x 30 is not over a global budget of 90
+    monkeypatch.setattr(pp.shutil, "disk_usage", lambda p: type("U", (), {"free": 1 * 2**30})())               # a nearly full disk
+    code, man = _run(_sub(tmp_path, "solo"), FakeConverter(conv.codec), monkeypatch, sets=SETS3, workers=1)       # one at a time: no new rule
+    assert code == 0
+
+
+def test_the_budget_numbers_are_the_converters_own():
+    src = (HERE.parent / "sft" / "sft_v1_records.py").read_text(encoding="utf-8")
+    assert float(re.search(r'"--budget-gb", type=float, default=([0-9.]+)', src).group(1)) == pp.CONVERTER_BUDGET_GB
+    assert float(re.search(r'"--global-budget-gb", type=float, default=([0-9.]+)', src).group(1)) == pp.CONVERTER_GLOBAL_BUDGET_GB
+    assert int(re.search(r"free0 < budget \+ \((\d+) << 30\)", src).group(1)) == pp.DISK_RESERVE_GIB
+
+
+def test_threads_reach_the_converter_only_when_given_and_the_flags_are_on_the_command_line(tmp_path, monkeypatch):
+    a = _args(tmp_path)
+    assert "--threads" not in pp.convert_command("set-a", a, tmp_path)
+    cmd = pp.convert_command("set-a", _args(tmp_path, threads=2), tmp_path)
+    assert cmd[cmd.index("--threads") + 1] == "2"
+    monkeypatch.setattr(pp, "run", lambda ns: ns)
+    ns = pp.main(["--sets", "a", "--work", "w", "--dictionary-dir", "d", "--encoder", "e", "--expect-dictionary-sha", D, "--expect-encoder-sha", E,
+                  "--workers", "3", "--threads", "2", "--cut-workers", "4"])
+    assert ns.workers == 3 and ns.threads == 2 and ns.cut_workers == 4
+    ns = pp.main(["--sets", "a", "--work", "w", "--dictionary-dir", "d", "--encoder", "e", "--expect-dictionary-sha", D, "--expect-encoder-sha", E])
+    assert ns.workers == 1 and ns.threads is None and ns.cut_workers == 1
+
+
+def test_the_convert_module_is_loaded_once_when_several_sets_check_their_licence_at_once(monkeypatch):
+    import importlib.util
+    monkeypatch.setattr(pp, "_CONVERT", None)
+    loads = []
+    real = importlib.util.spec_from_file_location
+    monkeypatch.setattr(importlib.util, "spec_from_file_location", lambda *a, **k: loads.append(a[0]) or real(*a, **k))
+    start, got = threading.Barrier(8), []
+    def go():
+        start.wait()
+        got.append(pp._convert())
+    threads = [threading.Thread(target=go) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(got) == 8 and all(m is got[0] for m in got) and loads.count("g10_convert_pipeline") == 1
+
+
+def test_cut_workers_give_the_same_release_bytes_and_bad_values_are_refused(tmp_path, conv, monkeypatch):
+    _, one = _run(_sub(tmp_path, "one"), FakeConverter(conv.codec), monkeypatch, sets=SETS3, cut_workers=1)
+    _, many = _run(_sub(tmp_path, "many"), FakeConverter(conv.codec), monkeypatch, sets=SETS3, cut_workers=3)
+    assert many["result"] == "cut" and many["release"]["release_manifest_sha256"] == one["release"]["release_manifest_sha256"]
+    assert _release_files(many) == _release_files(one)
+    for bad in (0, -1, True, 2.5, "3"):
+        with pytest.raises(pp.PipelineError, match="--cut-workers must be a positive integer"):
+            _run(_sub(tmp_path, f"bad{bad}".replace(".", "_")), conv, monkeypatch, cut_workers=bad)

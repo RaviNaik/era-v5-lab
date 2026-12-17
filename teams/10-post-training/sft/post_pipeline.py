@@ -2,7 +2,7 @@
 """The post-training data chain in one command: download, convert, tokenise, check and cut shards (G10).
 
     python post_pipeline.py --sets sft-dolly-15k,sft-oasst2 --work W --revisions-json hf_pins.json \\
-        --dictionary-dir D --encoder E --expect-dictionary-sha HEX --expect-encoder-sha HEX [--max-tokens N] [--name post]
+        --dictionary-dir D --encoder E --expect-dictionary-sha HEX --expect-encoder-sha HEX [--max-tokens N] [--name post] [--workers N]
 
 Each stage is a command that already exists; this file only runs them in order, checks what each one left behind, and stops with a reason.
 
@@ -12,6 +12,11 @@ Each stage is a command that already exists; this file only runs them in order, 
   2. all sets together: `post_shard_cut.cut_records` cuts the parts into shards under `W/shards/<name>/` with a `release.manifest`.
      Ids are unique across the sets. Anything left out is listed there with its reason.
 
+`--workers N` (default 1) converts up to N sets at the same time in stage 1; the manifest, the order of the shards and every output are the same as
+with 1 (the sets are collected in the order of `--sets`). Each conversion is its own `sft_v1_records.py full` process with its own threads (`--threads`, the
+converter's default is 4), so N sets keep about N times that many cores busy, and each may write up to its `--budget-gb`: the run refuses to start when N times the budget
+is over `--global-budget-gb` (the converter's own limit on everything under the work folder) or over the free disk less the converter's 20 GiB reserve.
+Stage 2 packs and writes the shards in one process; `--cut-workers N` (default 1) lets N worker processes parse and check the records for it (see `post_shard_cut.py`): the shards are the same bytes.
 A rerun does only what is missing. A set is not converted again when its record is for the same dictionary and encoder, its row
 checks passed, its rerun was deterministic, every part file still has the sha256 the record names, and the record's decision,
 generator model, licence and source still equal the set's row in the licence table (a set that is `excluded` or gone from the table now is
@@ -32,11 +37,14 @@ then convert in full. Only the `sft` role is handled: RL prompts and DPO pairs a
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -90,18 +98,23 @@ def parts_dir(work: Path, set_id: str) -> Path:
 
 LICENCE_KEYS = ("decision", "generator_model", "licence", "source")
 _CONVERT = None
+_CONVERT_LOCK = threading.Lock()
+CONVERTER_BUDGET_GB = 30.0            # `sft_v1_records.py full --budget-gb` default (a test compares the two)
+CONVERTER_GLOBAL_BUDGET_GB = 80.0     # `--global-budget-gb` default
+DISK_RESERVE_GIB = 20                 # the free disk the converter keeps back, on top of its budget
 
 
 def _convert():
     """`convert.py`, loaded once and only when a record is checked: the licence rule has one home, and this file does not copy it."""
     global _CONVERT
-    if _CONVERT is None:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("g10_convert_pipeline", HERE / "convert.py")
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules["g10_convert_pipeline"] = mod
-        spec.loader.exec_module(mod)
-        _CONVERT = mod
+    with _CONVERT_LOCK:                   # several sets are checked at once with --workers: load it once
+        if _CONVERT is None:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("g10_convert_pipeline", HERE / "convert.py")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["g10_convert_pipeline"] = mod
+            spec.loader.exec_module(mod)
+            _CONVERT = mod
     return _CONVERT
 
 
@@ -197,7 +210,26 @@ def convert_command(set_id: str, a, work: Path) -> list[str]:
         cmd += ["--budget-gb", str(a.budget_gb)]
     if a.global_budget_gb is not None:
         cmd += ["--global-budget-gb", str(a.global_budget_gb)]
+    if getattr(a, "threads", None) is not None:
+        cmd += ["--threads", str(a.threads)]
     return cmd
+
+
+def check_parallel_room(a, n_sets: int, work: Path) -> None:
+    """Before `--workers` N converts N sets at once: each may write up to its budget, and the converter only checks the disk and the global budget
+    against what is already there when it starts. Refuses when N times the per-set budget is over the global budget or over the free disk less the reserve."""
+    n = min(getattr(a, "workers", 1), n_sets)
+    if n < 2:
+        return
+    budget = a.budget_gb if a.budget_gb is not None else CONVERTER_BUDGET_GB
+    global_budget = a.global_budget_gb if a.global_budget_gb is not None else CONVERTER_GLOBAL_BUDGET_GB
+    if n * budget > global_budget:
+        raise PipelineError(f"--workers {n} converts {n} sets at once, each up to its {budget:g} GiB budget: {n * budget:g} GiB is over the {global_budget:g} GiB "
+                            "global budget; raise --global-budget-gb, lower --budget-gb or lower --workers")
+    free = shutil.disk_usage(work).free / 2**30
+    if free < n * budget + DISK_RESERVE_GIB:
+        raise PipelineError(f"--workers {n} converts {n} sets at once, each up to its {budget:g} GiB budget, and keeps {DISK_RESERVE_GIB} GiB back: that needs "
+                            f"{n * budget + DISK_RESERVE_GIB:g} GiB free under {work}, and {free:.0f} GiB are free; lower --workers or --budget-gb")
 
 
 def do_set(set_id: str, a, work: Path, runner=None) -> dict:
@@ -257,7 +289,8 @@ def cut_release(entries: list[dict], a, work: Path) -> dict:
     else:
         final.parent.mkdir(parents=True, exist_ok=True)
         release = cut.cut_records(files, final, tokenizer_sha256=tokenizer, dictionary_sha256=a.expect_dictionary_sha,
-                                  encoder_sha256=a.expect_encoder_sha, name=a.name, max_tokens=a.max_tokens, dictionary_dir=a.dictionary_dir)
+                                  encoder_sha256=a.expect_encoder_sha, name=a.name, max_tokens=a.max_tokens, dictionary_dir=a.dictionary_dir,
+                                  workers=getattr(a, "cut_workers", 1))
         reused = False
     expected = sum(e["rows_out"] for e in entries)
     if release["records_in"] != expected:
@@ -275,9 +308,23 @@ def run(a) -> int:
         raise PipelineError("--max-tokens must be at least 1")
     if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]*$", a.name):
         raise PipelineError("--name may hold letters, digits, - and _")
+    workers = getattr(a, "workers", 1)
+    if not isinstance(workers, int) or isinstance(workers, bool) or workers < 1:
+        raise PipelineError("--workers must be a positive integer")
+    if getattr(a, "threads", None) is not None and a.threads < 1:
+        raise PipelineError("--threads must be at least 1")
+    cut_workers = getattr(a, "cut_workers", 1)
+    if not isinstance(cut_workers, int) or isinstance(cut_workers, bool) or cut_workers < 1:
+        raise PipelineError("--cut-workers must be a positive integer")
     work = Path(a.work)
     work.mkdir(parents=True, exist_ok=True)
-    entries = [do_set(s, a, work) for s in sets]
+    check_parallel_room(a, len(sets), work)
+    if workers == 1 or len(sets) == 1:
+        entries = [do_set(s, a, work) for s in sets]
+    else:
+        _convert()                                                  # loaded here, once, before the sets are checked in several threads
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(sets))) as pool:
+            entries = list(pool.map(lambda s: do_set(s, a, work), sets))        # map keeps the order of --sets
     manifest = {"pipeline_version": 1, "role": "sft", "sets": entries,
                 "pins": {"dictionary_sha256": a.expect_dictionary_sha, "encoder_sha256": a.expect_encoder_sha}, "max_tokens": a.max_tokens, "name": a.name,
                 "max_rows": a.max_rows}
@@ -313,6 +360,9 @@ def main(argv=None) -> int:
     ap.add_argument("--budget-gb", type=float, help="per-set output budget of the converter (its default applies when not given)")
     ap.add_argument("--global-budget-gb", type=float, help="budget over every set under the work folder (its default applies when not given)")
     ap.add_argument("--adopt-records", action="store_true", help="reuse a record that has no pipeline note (made by hand with sft_v1_records.py full) as a full conversion; its row limit is unknown")
+    ap.add_argument("--workers", type=int, default=1, help="convert up to this many sets at the same time (default %(default)s: one after the other); see the docstring for the disk and budget rule")
+    ap.add_argument("--cut-workers", type=int, default=1, help="worker processes that parse and check the records in the cut (default %(default)s: one process); the shards are the same bytes")
+    ap.add_argument("--threads", type=int, help="RAYON_NUM_THREADS of each conversion (the converter's default 4 applies when not given)")
     ap.add_argument("--max-tokens", type=int, default=cut.DEFAULT_MAX_TOKENS, help="tokens per shard (default %(default)s)")
     ap.add_argument("--name", default="post", help="shard folder and shard name prefix (default %(default)s)")
     return run(ap.parse_args(argv))

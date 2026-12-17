@@ -540,6 +540,35 @@ def read_pairs(out_dir, shard_ids: Sequence[str] | None = None, **pins) -> Itera
             yield {"pair_id": rows[k]["pair_id"], "chosen": rows[k], "rejected": rows[k + 1], "prompt_len": prompt_len, "shard": shard_id}
 
 
+def pair_batch(pairs: Sequence[dict], pad_id: int = 0) -> dict:
+    """The batch `capstone/pref_optim.collate_preference_batch` builds from preference records, built from `read_pairs` pairs: rows `0:B` the chosen branches and
+    rows `B:2*B` the rejected ones, right-padded with `pad_id`; `input_ids` (long), `score_mask` and `attention_mask` (bool), `chosen_len` and `rejected_len` (scored
+    tokens per pair) and `pad_id`. A shard document is the record's branch plus the writer's one terminal EOS when the branch did not already end in it (mask 0), so
+    a branch can be one token longer than the record's. That token is unscored and follows every scored one, so no log-probability `batched_branch_logprobs` reads
+    changes. A pair whose scored tokens start at position 0 has no context token to score from and is refused, as `pref_optim` refuses it."""
+    import torch
+
+    pairs = list(pairs)
+    if not pairs:
+        raise ShardError("pair_batch needs at least one pair")
+    for pair in pairs:
+        if pair["prompt_len"] < 1:
+            raise ShardError(f"pair {pair['pair_id']}: no context token before the first scored token")
+    rows = [p["chosen"] for p in pairs] + [p["rejected"] for p in pairs]
+    width = max(len(r["input_ids"]) for r in rows)
+    input_ids = torch.full((len(rows), width), int(pad_id), dtype=torch.long)
+    score_mask = torch.zeros((len(rows), width), dtype=torch.bool)
+    attention_mask = torch.zeros((len(rows), width), dtype=torch.bool)
+    for k, row in enumerate(rows):
+        n = len(row["input_ids"])
+        input_ids[k, :n] = torch.tensor(row["input_ids"], dtype=torch.long)
+        score_mask[k, :n] = torch.tensor(row["loss_mask"], dtype=torch.bool)
+        attention_mask[k, :n] = True
+    b = len(pairs)
+    return {"input_ids": input_ids, "score_mask": score_mask, "attention_mask": attention_mask, "chosen_len": score_mask[:b].sum(dim=1),
+            "rejected_len": score_mask[b:].sum(dim=1), "pad_id": int(pad_id)}
+
+
 def read_prompts(out_dir, shard_ids: Sequence[str] | None = None, **pins) -> Iterator[dict]:
     """The serving prefixes of the `rl_prompts` shards, in shard order: `{"id", "prompt_ids", "set", "shard"}`. `prompt_ids` is the document without the terminal EOS
     the writer added, so it ends where the answer starts. Every shard is opened with `open_shard`; a shard of another role is refused, and so is a prompt

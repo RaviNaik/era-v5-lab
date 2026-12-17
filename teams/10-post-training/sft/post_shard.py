@@ -8,9 +8,20 @@ This module is the writer, the reader and the parity check of the spec's section
     open_shard(out_dir, shard_id)                  a checked reader: tokens, mask bits, boundaries, labels with -100
     check_shard(out_dir, shard_id, docs)           re-read the shard and compare every document with its source row
 
-A document is a dict with `id`, `input_ids`, `loss_mask`, and optionally `set`, `effort`, `content_sha256`, `pair_id`. The role
-(`sft`, `rl_prompt`, `dpo_chosen`, `dpo_rejected`) is a property of the shard. Every file is written to `<name>.tmp` and renamed,
-and the manifest is renamed last: a shard without a manifest is not a shard (the spec's failure model).
+A document is a dict with `id`, `input_ids`, `loss_mask`, and optionally `set`, `effort`, `content_sha256`, `pair_id`. A shard has one role
+(the manifest's `role`): `sft`, `rl_prompts` or `dpo_pairs` (the spec's section 3). Each document has a role of its own in `.docs.parquet`:
+`sft`, `rl_prompt`, or `dpo_chosen` / `dpo_rejected` (a DPO document carries it in its `role` field). Every file is written to `<name>.tmp` and
+renamed, and the manifest is renamed last: a shard without a manifest is not a shard (the spec's failure model).
+
+    pair_docs(record)                              the two documents of a `preference-pair-v1` record (chosen, then rejected)
+    prompt_doc(id, prompt_ids, ...)                one RL prompt document: the serving prefix, every mask bit 0
+    read_pairs(out_dir)                            the pairs of `dpo_pairs` shards, checked: adjacent, same `pair_id`, same prompt
+    read_prompts(out_dir)                          the serving prefixes of `rl_prompts` shards (the terminal EOS removed)
+
+RL prompts and DPO pairs follow the same rules as SFT documents (one terminal EOS, the first token never trains, ids inside the vocabulary,
+no chat marker the dictionary does not allow) and add their own: an RL prompt has no target; a DPO pair is two documents, `dpo_chosen` then
+`dpo_rejected`, with one `pair_id`, the same prompt and different completions, each with at least one target. A pair is written whole or left out
+whole (a half pair is not a pair), and it is never split across shards.
 
 `.mask`: 1,024-byte header (256 little-endian int32: magic 20261026, version 1, token count, sha256 of the `.bin` payload in
 slots 3 to 10, zeros), then ceil(tokens / 8) bytes. Token i is bit i % 8 (least significant first) of byte i // 8.
@@ -30,7 +41,8 @@ BIN_MAGIC, BIN_VERSION = 20261025, 2          # Team 1's shard header (shard_for
 MASK_MAGIC, MASK_VERSION = 20261026, 1
 HEADER_BYTES = 1024
 IGNORE = -100
-ROLES = ("sft", "rl_prompt", "dpo_chosen", "dpo_rejected")
+ROLES = ("sft", "rl_prompt", "dpo_chosen", "dpo_rejected")           # the role of a document (`.docs.parquet`)
+SHARD_ROLES = ("sft", "rl_prompts", "dpo_pairs")                       # the role of a shard (the manifest), spec section 3
 MANIFEST_VERSION = 1
 
 
@@ -116,6 +128,117 @@ def check_document(doc: dict, role: str, vocab_size: int, allowed_special: set[i
     return None
 
 
+def _doc_role(doc: dict, shard_role: str) -> str | None:
+    """The role a document has in a shard of `shard_role`: fixed by the shard for `sft` and `rl_prompts` (and for the single-side `dpo_chosen` and
+    `dpo_rejected` shards of #2101), named by the document itself in a `dpo_pairs` shard (None when it names none of the two)."""
+    if shard_role == "sft":
+        return "sft"
+    if shard_role == "rl_prompts":
+        return "rl_prompt"
+    if shard_role == "dpo_pairs":
+        r = doc.get("role")
+        return r if r in ("dpo_chosen", "dpo_rejected") else None
+    return shard_role
+
+
+def _normalised(doc: dict, eos_id: int) -> tuple[list[int], list[int]]:
+    """The ids and mask bits of a document as they are stored: one terminal EOS (appended with bit 0), bit 0 of the first token cleared."""
+    ids, mask = list(doc["input_ids"]), list(doc["loss_mask"])
+    if ids[-1] != eos_id:
+        ids.append(eos_id)
+        mask.append(0)
+    mask[0] = 0
+    return ids, mask
+
+
+def _first_target(mask: list[int]) -> int:
+    return next(t for t in range(1, len(mask)) if mask[t])
+
+
+def _pair_units(docs: Sequence[dict]) -> list[tuple[int, ...]]:
+    """Source row indices as units: `(i, i + 1)` when row i is a `dpo_chosen` document and row i + 1 the `dpo_rejected` one with the same non-empty `pair_id`,
+    else `(i,)`, a row that belongs to no pair."""
+    units: list[tuple[int, ...]] = []
+    i = 0
+    while i < len(docs):
+        a, b = docs[i], docs[i + 1] if i + 1 < len(docs) else None
+        if (isinstance(a, dict) and isinstance(b, dict) and a.get("role") == "dpo_chosen" and b.get("role") == "dpo_rejected"
+                and isinstance(a.get("pair_id"), str) and a["pair_id"] and a["pair_id"] == b.get("pair_id")):
+            units.append((i, i + 1))
+            i += 2
+        else:
+            units.append((i,))
+            i += 1
+    return units
+
+
+def _pair_reason(chosen: dict, rejected: dict, eos_id: int, seen_pairs: set[str]) -> str | None:
+    """The reason a pair whose two sides are each fine cannot be written, else None."""
+    if chosen["pair_id"] in seen_pairs:
+        return "duplicate_pair_id"
+    if chosen["id"] == rejected["id"]:
+        return "duplicate_id"
+    ids_c, mask_c = _normalised(chosen, eos_id)
+    ids_r, mask_r = _normalised(rejected, eos_id)
+    pc, pr = _first_target(mask_c), _first_target(mask_r)       # the prompt is what comes before the first target; both sides have one (zero_targets)
+    if pc != pr or ids_c[:pc] != ids_r[:pr]:
+        return "prompt_differs"
+    if ids_c[pc:] == ids_r[pr:]:
+        return "identical_branches"
+    return None
+
+
+def _plan(docs: Sequence[dict], shard_role: str, vocab_size: int, allowed: set[int], specials: set[int], eos_id: int, max_tokens: int):
+    """Decide, row by row, what is written: `(kept, left_out, total_tokens)`. A unit is one row, or in a `dpo_pairs` shard a pair: both rows of a pair are kept or
+    both are left out (the side that is wrong gets its own reason, the other `pair_partner_left_out`), and a pair that does not fit the shard moves to the next one whole."""
+    seen: set[str] = set()
+    seen_pairs: set[str] = set()
+    kept: list[dict] = []
+    left_out: list[dict] = []
+    total = 0
+    for unit in (_pair_units(docs) if shard_role == "dpo_pairs" else [(i,) for i in range(len(docs))]):
+        reasons: dict[int, str | None] = {}
+        for i in unit:
+            doc = docs[i]
+            doc_id, doc_role = doc.get("id"), _doc_role(doc, shard_role)
+            if shard_role == "dpo_pairs" and len(unit) == 1:
+                reasons[i] = "unpaired"
+            elif doc_role is None:
+                reasons[i] = "bad_role"
+            elif not isinstance(doc_id, str) or not doc_id:
+                reasons[i] = "bad_record"
+            elif doc_id in seen:
+                reasons[i] = "duplicate_id"
+            else:
+                reasons[i] = check_document(doc, doc_role, vocab_size, allowed, specials, eos_id)
+        if len(unit) == 2:
+            if any(reasons.values()):
+                reasons = {i: reasons[i] or "pair_partner_left_out" for i in unit}
+            else:
+                reason = _pair_reason(docs[unit[0]], docs[unit[1]], eos_id, seen_pairs)
+                reasons = {i: reason for i in unit}
+        if all(r is None for r in reasons.values()):
+            n = sum(len(docs[i]["input_ids"]) + (0 if docs[i]["input_ids"][-1] == eos_id else 1) for i in unit)
+            if n > max_tokens:
+                reasons = {i: "too_long_for_a_shard" for i in unit}
+            elif total + n > max_tokens:
+                reasons = {i: "does_not_fit" for i in unit}            # the caller starts the next shard with it
+        if any(r is not None for r in reasons.values()):
+            for i in unit:
+                doc_id = docs[i].get("id")
+                left_out.append({"id": doc_id if isinstance(doc_id, str) else None, "index": i, "reason": reasons[i]})
+            continue
+        for i in unit:
+            doc = docs[i]
+            seen.add(doc["id"])
+            ids, mask = _normalised(doc, eos_id)
+            kept.append({"doc": doc, "ids": ids, "mask": mask, "role": _doc_role(doc, shard_role)})
+            total += len(ids)
+        if len(unit) == 2:
+            seen_pairs.add(docs[unit[0]]["pair_id"])
+    return kept, left_out, total
+
+
 def write_shard(out_dir, shard_id: str, docs: Sequence[dict], *, role: str, tokenizer_sha256: str, vocab_size: int, eos_id: int,
                 allowed_special_ids: Sequence[int], special_ids: Sequence[int], dictionary_sha256: str | None = None,
                 encoder_sha256: str | None = None, record_schema: str = "sft-record-v1", max_tokens: int = 1 << 26) -> dict:
@@ -124,42 +247,13 @@ def write_shard(out_dir, shard_id: str, docs: Sequence[dict], *, role: str, toke
     record's own when its last id is the EOS, else appended with mask 0); the first token of every document has mask bit 0."""
     import pyarrow as pa
     import pyarrow.parquet as pq
-    if role not in ROLES:
-        raise ShardError(f"role {role!r} is not one of {ROLES}")
+    if role not in (*SHARD_ROLES, *ROLES):
+        raise ShardError(f"role {role!r} is not one of {(*SHARD_ROLES, *ROLES)}")
+    shard_role = "rl_prompts" if role == "rl_prompt" else role           # `rl_prompt` (the name of #2101) is the same shard role as `rl_prompts`
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     allowed, specials = set(allowed_special_ids), set(special_ids) | set(allowed_special_ids) | {eos_id}
-    seen: set[str] = set()
-    kept: list[dict] = []
-    left_out: list[dict] = []
-    total = 0
-    for index, doc in enumerate(docs):
-        doc_id = doc.get("id")
-        reason = None
-        if not isinstance(doc_id, str) or not doc_id:
-            reason = "bad_record"
-        elif doc_id in seen:
-            reason = "duplicate_id"
-        else:
-            reason = check_document(doc, role, vocab_size, allowed, specials, eos_id)
-        if reason is None:
-            n = len(doc["input_ids"]) + (0 if doc["input_ids"][-1] == eos_id else 1)
-            if n > max_tokens:
-                reason = "too_long_for_a_shard"
-            elif total + n > max_tokens:
-                reason = "does_not_fit"            # the caller starts the next shard with it
-        if reason is not None:
-            left_out.append({"id": doc_id if isinstance(doc_id, str) else None, "index": index, "reason": reason})
-            continue
-        seen.add(doc_id)
-        ids = list(doc["input_ids"])
-        mask = list(doc["loss_mask"])
-        if ids[-1] != eos_id:
-            ids.append(eos_id)
-            mask.append(0)
-        mask[0] = 0
-        kept.append({"doc": doc, "ids": ids, "mask": mask})
-        total += len(ids)
+    kept, left_out, total = _plan(docs, shard_role, vocab_size, allowed, specials, eos_id, max_tokens)
     if len(kept) + len(left_out) != len(docs):
         raise ShardError("records in do not equal documents written plus left out")
     if not kept:
@@ -183,7 +277,7 @@ def write_shard(out_dir, shard_id: str, docs: Sequence[dict], *, role: str, toke
         "content_sha256": [k["doc"].get("content_sha256") for k in kept],
         "effort": [k["doc"].get("effort") for k in kept],
         "n_trained": [int(sum(k["mask"])) for k in kept],
-        "role": [role] * len(kept),
+        "role": [k["role"] for k in kept],
         "pair_id": [k["doc"].get("pair_id") for k in kept],
     }
     docs_tmp = out_dir / f"{shard_id}.docs.parquet.tmp"
@@ -193,9 +287,9 @@ def write_shard(out_dir, shard_id: str, docs: Sequence[dict], *, role: str, toke
     os.replace(idx_tmp, out_dir / f"{shard_id}.idx.npy")
     os.replace(docs_tmp, out_dir / f"{shard_id}.docs.parquet")
     manifest = {
-        "manifest_version": MANIFEST_VERSION, "shard_id": shard_id, "role": role, "record_schema": record_schema,
+        "manifest_version": MANIFEST_VERSION, "shard_id": shard_id, "role": shard_role, "record_schema": record_schema,
         "documents": len(kept), "token_count": total, "trained_tokens": int(mask_all.sum()),
-        "records_in": len(docs), "left_out": left_out,
+        "records_in": len(docs), "left_out": left_out, **({"pairs": len(kept) // 2} if shard_role == "dpo_pairs" else {}),
         "tokenizer_sha256": tokenizer_sha256, "dictionary_sha256": dictionary_sha256, "encoder_sha256": encoder_sha256,
         "vocab_size": vocab_size, "eos_id": eos_id, "allowed_special_ids": sorted(allowed),
         "bin_payload_sha256": bin_sha, "bin_sha256": sha256_file(out_dir / f"{shard_id}.bin"),
@@ -342,6 +436,13 @@ def check_shard(out_dir, shard_id: str, docs: Sequence[dict], **pins) -> dict:
     table = pq.read_table(Path(out_dir) / f"{shard_id}.docs.parquet")
     if table.column("record_id").to_pylist() != [d["id"] for d in expected]:
         raise ShardError("the documents are not the source rows in the same order")
+    want_roles = [_doc_role(d, m["role"]) for d in expected]
+    if table.column("role").to_pylist() != want_roles:
+        raise ShardError("the document roles in .docs.parquet are not the source rows' roles")
+    if table.column("pair_id").to_pylist() != [d.get("pair_id") for d in expected]:
+        raise ShardError("the pair ids in .docs.parquet are not the source rows' pair ids")
+    if m["role"] == "dpo_pairs":
+        _check_pairs(shard, table.column("role").to_pylist(), table.column("pair_id").to_pylist(), shard_id)
     for i, d in enumerate(expected):
         ids, bits = shard.doc(i)
         want_ids = list(d["input_ids"]) + ([] if d["input_ids"][-1] == eos else [eos])
@@ -354,3 +455,97 @@ def check_shard(out_dir, shard_id: str, docs: Sequence[dict], **pins) -> dict:
     if m["records_in"] != len(docs) or m["documents"] + len(m["left_out"]) != len(docs):
         raise ShardError("counts do not reconcile: records in != documents + left out")
     return {"documents": len(shard), "tokens": m["token_count"], "trained_tokens": m["trained_tokens"], "left_out": len(m["left_out"])}
+
+
+def _check_pairs(shard: "Shard", roles: list, pair_ids: list, shard_id: str) -> None:
+    """The structure of a `dpo_pairs` shard: documents 2k and 2k + 1 are `dpo_chosen` then `dpo_rejected`, with the same `pair_id` (not used by another pair), the
+    same prompt (what comes before the first target) and different completions, each side with a target."""
+    if len(shard) % 2 or len(roles) != len(shard):
+        raise ShardError(f"{shard_id}: a dpo_pairs shard holds an odd number of documents")
+    seen: set[str] = set()
+    for k in range(0, len(shard), 2):
+        if roles[k] != "dpo_chosen" or roles[k + 1] != "dpo_rejected" or not pair_ids[k] or pair_ids[k] != pair_ids[k + 1]:
+            raise ShardError(f"{shard_id}: documents {k} and {k + 1} are not a dpo_chosen / dpo_rejected pair with one pair_id")
+        if pair_ids[k] in seen:
+            raise ShardError(f"{shard_id}: pair_id {pair_ids[k]!r} is used by two pairs")
+        seen.add(pair_ids[k])
+        (ids_c, bits_c), (ids_r, bits_r) = shard.doc(k), shard.doc(k + 1)
+        if not bits_c[1:].any() or not bits_r[1:].any():
+            raise ShardError(f"{shard_id}: pair {pair_ids[k]!r} has a side with no target")
+        pc, pr = int(np.argmax(bits_c)), int(np.argmax(bits_r))
+        if pc != pr or ids_c[:pc].tolist() != ids_r[:pr].tolist():
+            raise ShardError(f"{shard_id}: pair {pair_ids[k]!r} has two different prompts")
+        if ids_c[pc:].tolist() == ids_r[pr:].tolist():
+            raise ShardError(f"{shard_id}: pair {pair_ids[k]!r} has two identical completions")
+
+
+def pair_docs(record: dict) -> list[dict]:
+    """The two documents of a `preference-pair-v1` record (`adapters/preference_record.py`), `dpo_chosen` then `dpo_rejected`, ready for
+    `write_shard(..., role="dpo_pairs")`. Each is the prompt, the actions through the stop id and what follows it (`branch_ids_and_mask`: the mask is 0 on the
+    prompt and the suffix). `id` is `<pair_id>#chosen` / `<pair_id>#rejected`; `set` is the record's provenance source; `content_sha256` is the sha256 of the
+    record as canonical JSON (the record has no hash of its own). Raises ShardError for a record `preference_record.validate` refuses."""
+    pr = _preference_record()
+    try:
+        pr.validate(record)
+    except pr.PreferenceRecordError as exc:
+        raise ShardError(f"not a preference-pair-v1 record: {exc}") from None
+    digest = sha256_bytes(json.dumps(record, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    docs = []
+    for which in ("chosen", "rejected"):
+        ids, mask = pr.branch_ids_and_mask(record, which)
+        docs.append({"id": f"{record['pair_id']}#{which}", "set": record["provenance"]["source"], "content_sha256": digest, "input_ids": ids, "loss_mask": mask,
+                     "pair_id": record["pair_id"], "role": f"dpo_{which}"})
+    return docs
+
+
+def prompt_doc(doc_id: str, prompt_ids: Sequence[int], *, set_id: str | None = None, content_sha256: str | None = None, effort: str | None = None) -> dict:
+    """One RL prompt document for `write_shard(..., role="rl_prompts")`: the serving prefix, which ends where the answer starts, with every mask bit 0
+    (nothing in a prompt is trained). The writer adds the shard's terminal EOS; `read_prompts` removes it again."""
+    ids = [int(x) for x in prompt_ids]
+    return {"id": doc_id, "set": set_id, "content_sha256": content_sha256, "effort": effort, "input_ids": ids, "loss_mask": [0] * len(ids)}
+
+
+def _preference_record():
+    import importlib.util
+    path = Path(__file__).resolve().parent.parent / "adapters" / "preference_record.py"
+    spec = importlib.util.spec_from_file_location("g10_preference_record_for_post_shard", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def read_pairs(out_dir, shard_ids: Sequence[str] | None = None, **pins) -> Iterator[dict]:
+    """The pairs of the `dpo_pairs` shards, in shard order: `{"pair_id", "chosen", "rejected", "prompt_len", "shard"}`, `chosen` and `rejected` being the rows
+    `read_rows` gives. Every shard is opened with `open_shard` and its pair structure is checked (`_check_pairs`) before the first pair is given. A shard
+    of another role is refused, not skipped: asking for pairs from SFT shards is a mistake worth stopping at."""
+    out_dir = Path(out_dir)
+    ids = list_shards(out_dir) if shard_ids is None else list(shard_ids)
+    for shard_id in ids:
+        manifest = json.loads((out_dir / f"{shard_id}.json").read_text(encoding="utf-8"))
+        if manifest.get("role") != "dpo_pairs":
+            raise ShardError(f"{shard_id}: role {manifest.get('role')!r}, not dpo_pairs")
+        import pyarrow.parquet as pq
+        shard = open_shard(out_dir, shard_id, **pins)
+        table = pq.read_table(out_dir / f"{shard_id}.docs.parquet").to_pydict()
+        _check_pairs(shard, table["role"], table["pair_id"], shard_id)
+        rows = list(read_rows(out_dir, [shard_id], **pins))
+        for k in range(0, len(rows), 2):
+            prompt_len = next(t for t in range(len(rows[k]["loss_mask"])) if rows[k]["loss_mask"][t])
+            yield {"pair_id": rows[k]["pair_id"], "chosen": rows[k], "rejected": rows[k + 1], "prompt_len": prompt_len, "shard": shard_id}
+
+
+def read_prompts(out_dir, shard_ids: Sequence[str] | None = None, **pins) -> Iterator[dict]:
+    """The serving prefixes of the `rl_prompts` shards, in shard order: `{"id", "prompt_ids", "set", "shard"}`. `prompt_ids` is the document without the terminal EOS
+    the writer added, so it ends where the answer starts. Every shard is opened with `open_shard`; a shard of another role is refused, and so is a prompt
+    with a mask bit set."""
+    out_dir = Path(out_dir)
+    for shard_id in (list_shards(out_dir) if shard_ids is None else list(shard_ids)):
+        manifest = json.loads((out_dir / f"{shard_id}.json").read_text(encoding="utf-8"))
+        if manifest.get("role") != "rl_prompts":
+            raise ShardError(f"{shard_id}: role {manifest.get('role')!r}, not rl_prompts")
+        for row in read_rows(out_dir, [shard_id], **pins):
+            if row["role"] != "rl_prompt" or any(row["loss_mask"]) or row["n_trained"] != 0:
+                raise ShardError(f"{shard_id}: document {row['id']} is not an untrained RL prompt")
+            if row["input_ids"][-1] != manifest["eos_id"]:
+                raise ShardError(f"{shard_id}: document {row['id']} does not end with the shard's EOS")
+            yield {"id": row["id"], "prompt_ids": row["input_ids"][:-1], "set": row["set"], "shard": shard_id}

@@ -29,6 +29,7 @@ slots 3 to 10, zeros), then ceil(tokens / 8) bytes. Token i is bit i % 8 (least 
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -507,7 +508,10 @@ def prompt_doc(doc_id: str, prompt_ids: Sequence[int], *, set_id: str | None = N
     return {"id": doc_id, "set": set_id, "content_sha256": content_sha256, "effort": effort, "input_ids": ids, "loss_mask": [0] * len(ids)}
 
 
+@functools.lru_cache(maxsize=1)
 def _preference_record():
+    """`adapters/preference_record.py`, loaded once by path (it is not on this module's import path). Cached: `pair_docs` calls this once per record, and
+    loading the file each time cost 0.24 ms per pair. One cached module also means one `PreferenceRecordError` class for every caller."""
     import importlib.util
     path = Path(__file__).resolve().parent.parent / "adapters" / "preference_record.py"
     spec = importlib.util.spec_from_file_location("g10_preference_record_for_post_shard", path)

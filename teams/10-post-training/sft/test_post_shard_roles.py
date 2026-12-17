@@ -147,6 +147,15 @@ def test_pairs_with_no_target_on_a_side_or_prompt_only_documents_are_not_pairs(t
     assert {x["index"]: x["reason"] for x in m["left_out"]} == {4: "zero_targets", 5: "zero_targets"} and m["pairs"] == 2        # each side is judged on its own first
 
 
+def test_the_preference_record_module_is_loaded_once_so_pair_docs_does_not_reload_a_file_per_record():
+    assert ps._preference_record() is ps._preference_record()
+    first = ps._preference_record()
+    with pytest.raises(first.PreferenceRecordError):
+        first.validate({})                                          # the error class a caller catches is the one `pair_docs` raises
+    with pytest.raises(ps.ShardError):
+        ps.pair_docs({})
+
+
 def test_pair_docs_refuses_a_record_that_is_not_valid_and_hashes_the_record(tmp_path):
     rec = pair(0)
     a, b = ps.pair_docs(rec)

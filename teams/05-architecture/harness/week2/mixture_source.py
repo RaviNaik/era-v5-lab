@@ -18,10 +18,16 @@ Byte table guard (#1926): the trainer's --byte-table gives the model its bytes f
 loader's byte table (its stage config's `byte_table`) gives the byte count of every training target. They must be the
 same table. `check_byte_table` compares the two names (sha256) and the byte count of every id; the trainer refuses to
 start otherwise and records the loader's table in the manifest.
+
+Repeated ids (#2055): the final dictionary's shards hold ids whose bytes repeat a lower id's. TSAI's ruling: each counts
+as its first id. With `first_ids` the rows reach the trainer mapped, inputs and targets. Rows a loader has already
+mapped pass through unchanged.
 """
 
 from pathlib import Path
 import sys
+
+from .repeated_ids import to_first_ids
 
 TEAM6 = Path(__file__).resolve().parents[3] / "06-performance"
 TEAM8_COMPOSITION = Path(__file__).resolve().parents[3] / "08-monitoring" / "metrics_logger" / "composition.py"
@@ -31,7 +37,7 @@ _TEAM8 = None
 def team8_composition():
     """Team 8's per-batch composition helpers (metrics_logger/composition.py), loaded from their file once: the trainer
     writes the keys their private panels 35 to 37 and the indic_share alarm read, with their definitions of the lanes and
-    of native Indic (a translated `ind-<lang>-sangraha-s` pack is not native)."""
+    of the Indic share (native plus the translated `ind-<lang>-sangraha-s` packs, as in Team 2's 8%)."""
     global _TEAM8
     if _TEAM8 is None:
         import importlib.util
@@ -93,17 +99,18 @@ def data_parallel(environ=None):
     return rank, world
 
 
-def rank_stream(config_path, batch_size, seq_len, rank=0, world=1):
+def rank_stream(config_path, batch_size, seq_len, rank=0, world=1, first_ids=None):
     """The MixtureStream of one data-parallel rank (TSAI's review of #1006: multi-process support).
 
     `batch_size` is the GLOBAL row count (run.batch_size, the same on any number of processes) and must divide by
     `world`; the rank's loader gives rows [rank::world] of each global batch, batch_size / world rows. The loader's
     state is the same on every rank (#1002), so a checkpoint saved by any rank resumes on any world size: each rank
-    rebuilds its loader for its own rank and world and loads that one state."""
+    rebuilds its loader for its own rank and world and loads that one state. `first_ids`: as in MixtureStream."""
     if batch_size % world:
         raise ValueError(f"run.batch_size {batch_size} does not divide by WORLD_SIZE {world}: each rank needs the "
                          "same number of rows")
-    return MixtureStream(load_loader(config_path, dp_rank=rank, dp_world=world), batch_size // world, seq_len)
+    return MixtureStream(load_loader(config_path, dp_rank=rank, dp_world=world), batch_size // world, seq_len,
+                         first_ids=first_ids)
 
 
 def split_fields(batch):
@@ -117,10 +124,13 @@ def split_fields(batch):
 
 
 class MixtureStream:
-    """BatchStream's interface (next, state_dict, load_state_dict) over Team 6's loader."""
+    """BatchStream's interface (next, state_dict, load_state_dict) over Team 6's loader.
 
-    def __init__(self, loader, rows, seq_len):
+    first_ids: the run's Artifacts.first_ids ([V], or None when no row of the table repeats another)."""
+
+    def __init__(self, loader, rows, seq_len, first_ids=None):
         self.loader = loader
+        self.first_ids = first_ids
         self.rows = rows
         self.seq_len = seq_len
         self._last = None   # (global batch number, the loader's rows) of the batch next() returned last
@@ -153,15 +163,17 @@ class MixtureStream:
                 f"mixture batch is {shape[0]} rows x {shape[1]} positions; the trainer expects "
                 f"run.batch_size={self.rows} rows x model.block_size={self.seq_len} (set the loader's stage)"
             )
+        x, y, *rest = batch
+        batch = (to_first_ids(x, self.first_ids), to_first_ids(y, self.first_ids), *rest)
         return tuple(t.to(device) for t in batch)
 
     def composition_row(self):
         """Team 8's composition keys for the batch next() returned last (teams/08-monitoring/docs/composition_w5.md,
         section 2), for the trainer's metrics row of that step:
 
-        - indic_share: native Indic tokens / all real tokens of the batch; lane_share_tokens and lane_share_bytes:
-          {lane: share}. From the loader's own composition(n) (tokens and target bytes per pack), each pack's lane from
-          the loader's pack tables, through Team 8's batch_composition, so the definitions are theirs.
+        - indic_share: native plus translated Indic tokens / all real tokens of the batch; lane_share_tokens and
+          lane_share_bytes: {lane: share}. From the loader's own composition(n) (tokens and target bytes per pack), each
+          pack's lane from the loader's pack tables, through Team 8's batch_composition, so the definitions are theirs.
         - data_tokens_seen: the real tokens the loader has placed in batches 0..n, from its plan (passes x supply). It
           is the loader's position in the data, restored with the loader's state, so a resumed run continues it with
           no state of its own. Batches skipped after a rollback (add_skip) are counted: the data moved past them.
@@ -174,7 +186,7 @@ class MixtureStream:
         if int(getattr(self.loader, "dp_world", 1)) != 1:
             return {}
         n, raw = self._last
-        line = self.loader.composition(n, batch=raw)
+        line = self.loader.composition(n, batch=raw, hashes=False)   # the keys read no batch hash (task 8, #2039)
         team8 = team8_composition()
         tables, nbytes = self.loader.tables, line.get("by_pack_bytes") or {}
         docs = [{"pack": p, "domain": tables[p].lane, "tokens": t, "bytes": nbytes.get(p, 0)}
@@ -228,6 +240,17 @@ class MixtureStream:
     def dictionary_sha256(self):
         """The dictionary whose ids the loader's shards hold, or None when the loader does not say."""
         return getattr(self.loader, "dictionary_sha256", None)
+
+    def shard_pins(self):
+        """What made the loader's shard ids: {"tokenizer_sha256", "dictionary_sha256", "encoder_sha256", "eos_id"}, or
+        None when the loader does not say. Held-out shards (--heldout-shards, #2047) must match all four."""
+        tokenizers = {(getattr(s, "manifest", None) or {}).get("tokenizer_sha256") for table in (getattr(self.loader, "tables", None) or {}).values()
+                      for s in table.shards}
+        pins = {"tokenizer_sha256": tokenizers.pop() if len(tokenizers) == 1 else None,
+                "dictionary_sha256": getattr(self.loader, "dictionary_sha256", None),
+                "encoder_sha256": getattr(self.loader, "encoder_sha256", None),
+                "eos_id": getattr(self.loader, "eos", None)}
+        return None if any(v is None for v in pins.values()) else pins
 
     def byte_table(self):
         """The loader's byte table (#1926): {"name", "sha256", "dictionary_sha256", "eos_id", "byte_len"}, or None when

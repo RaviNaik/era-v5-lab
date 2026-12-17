@@ -5,10 +5,15 @@ import torch
 from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 
+from .repeated_ids import to_first_ids
+
 
 # Bound the dense vocabulary projection and FP32 cross-entropy workspace.
 # The eval token budget is a required caller input (TSAI 6 Dec stage-value rule):
 # pass max_batch_tokens= into evaluate(); there is no module default.
+# Positions per head call when the caller gives no head_chunk: sized for the 131,072-id vocabulary. The trainer
+# passes its run.head_chunk (train_week2.head_chunk_size), which shrinks with the vocabulary, so a held-out pass at
+# the final dictionary's 1,287,967 ids holds no more score memory than a training step does.
 EVAL_HEAD_TOKENS = 512
 
 
@@ -24,6 +29,13 @@ def token_nll(logits, targets):
         ignore_index=-100,
         reduction="none",
     ).reshape(targets.shape)
+
+
+def _as_first_ids(model, *ids):
+    """The ids with each repeated id as its first id (#2055): the KAS head gives a repeated id no logit. Every caller of
+    evaluate() is covered here, whatever wrote its ids; the bytes, and so val/bpb's denominator, do not change."""
+    first = getattr(getattr(model, "head", None), "first_ids", None)
+    return [to_first_ids(i, first) for i in ids]
 
 
 def _length_batches(windows, max_batch_tokens):
@@ -44,7 +56,7 @@ def _length_batches(windows, max_batch_tokens):
         yield batch
 
 
-def _scored_batches(model, dataset, device, autocast_context, max_batch_tokens):
+def _scored_batches(model, dataset, device, autocast_context, max_batch_tokens, head_chunk=EVAL_HEAD_TOKENS):
     for indices in _length_batches(dataset.windows, max_batch_tokens):
         rows = [dataset.windows[i] for i in indices]
         # Each row is an independent document window with right padding only.
@@ -58,6 +70,7 @@ def _scored_batches(model, dataset, device, autocast_context, max_batch_tokens):
             batch_first=True,
             padding_value=-100,
         ).to(device)
+        x, y = _as_first_ids(model, x, y)
         valid = y != -100
         with autocast_context():
             hidden = model.hidden(x, valid)[valid]
@@ -66,7 +79,7 @@ def _scored_batches(model, dataset, device, autocast_context, max_batch_tokens):
                 [
                     token_nll(model.head(h), t)
                     for h, t in zip(
-                        hidden.split(EVAL_HEAD_TOKENS), targets.split(EVAL_HEAD_TOKENS)
+                        hidden.split(head_chunk), targets.split(head_chunk)
                     )
                 ]
             )
@@ -85,6 +98,7 @@ def _fixed_batches(model, dataset, batch_size, device, autocast_context):
     for start in range(0, len(dataset.windows), batch_size):
         indices = range(start, min(start + batch_size, len(dataset.windows)))
         x, y, lengths = dataset.batch(indices, device)
+        x, y = _as_first_ids(model, x, y)
         with autocast_context():
             nll = token_nll(model(x, y != -100), y)
         if not torch.isfinite(nll).all():
@@ -98,8 +112,13 @@ def _fixed_batches(model, dataset, batch_size, device, autocast_context):
 
 @torch.no_grad()
 def evaluate(
-    model, dataset, batch_size, device, autocast_context, *, max_batch_tokens=None
+    model, dataset, batch_size, device, autocast_context, *, max_batch_tokens=None, head_chunk=None, on_batch=None
 ):
+    """head_chunk: positions per head call (the trainer's run.head_chunk); None keeps EVAL_HEAD_TOKENS."""
+    # on_batch: called with no arguments after each scored batch. The trainer re-arms its step watchdog there (#2051),
+    # so the watchdog times one held-out batch, not the whole evaluation; None leaves the evaluation as it was.
+    if head_chunk is not None and (not isinstance(head_chunk, int) or isinstance(head_chunk, bool) or head_chunk < 1):
+        raise ValueError(f"head_chunk must be a positive number of positions, not {head_chunk!r}")
     training = model.training
     cpu_rng = torch.get_rng_state()
     cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
@@ -113,7 +132,8 @@ def evaluate(
             _fixed_batches(model, dataset, batch_size, device, autocast_context)
             if max_batch_tokens is None
             else _scored_batches(
-                model, dataset, device, autocast_context, max_batch_tokens
+                model, dataset, device, autocast_context, max_batch_tokens,
+                EVAL_HEAD_TOKENS if head_chunk is None else head_chunk,
             )
         )
         for i, nats, size, count in rows:
@@ -128,6 +148,8 @@ def evaluate(
                 totals['nats'].append(nats)
                 totals['bytes'] += size
                 totals['tokens'] += count
+            if on_batch is not None:
+                on_batch()
         if byte_count != getattr(dataset, "encoded_bytes", dataset.raw_bytes):
             raise ValueError("Heldout denominator failed byte conservation")
         total = math.fsum(values)

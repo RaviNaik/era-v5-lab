@@ -81,6 +81,10 @@ def test_rows_that_are_not_a_chosen_then_rejected_pair_with_one_pair_id_are_unpa
     m = write(tmp_path, docs)
     assert {x["index"]: x["reason"] for x in m["left_out"]} == {0: "unpaired", 1: "unpaired", 2: "unpaired", 3: "unpaired", 6: "unpaired", 7: "unpaired"}
     assert m["pairs"] == 1 and [g["pair_id"] for g in ps.read_pairs(tmp_path)] == ["toy/2"]
+    reversed_pair = pairs_to_docs([pair(5), pair(6)])
+    reversed_pair[2], reversed_pair[3] = reversed_pair[3], reversed_pair[2]        # pair 6 written rejected first, then chosen: not a pair
+    m3 = write(tmp_path / "r", reversed_pair)
+    assert {x["index"]: x["reason"] for x in m3["left_out"]} == {2: "unpaired", 3: "unpaired"} and [g["pair_id"] for g in ps.read_pairs(tmp_path / "r")] == ["toy/5"]
     no_role = pairs_to_docs([pair(0), pair(1)])
     del no_role[0]["role"]                                         # a row that names no role is never part of a pair
     m2 = write(tmp_path / "b", no_role)
@@ -186,6 +190,52 @@ def test_a_dpo_shard_whose_roles_or_pair_ids_were_changed_after_writing_is_refus
     rewrite(role=["dpo_chosen", "dpo_rejected", "dpo_chosen", "dpo_chosen"])
     with pytest.raises(ps.ShardError, match="document roles in .docs.parquet"):
         ps.check_shard(tmp_path, "t-000000", docs)
+
+
+def retag(folder, shard_id="t-000000", *, mask_bits=None, parquet=None):
+    """Change a written shard behind the writer's back and keep every hash in step, so only the readers' structure checks can see it."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    manifest_path = Path(folder) / f"{shard_id}.json"
+    manifest = json.loads(manifest_path.read_text())
+    if mask_bits is not None:
+        mask_path = Path(folder) / f"{shard_id}.mask"
+        raw = bytearray(mask_path.read_bytes())
+        body = ps.pack_bits(mask_bits)
+        raw[ps.HEADER_BYTES:] = body
+        mask_path.write_bytes(bytes(raw))
+        manifest["mask_sha256"] = ps.sha256_file(mask_path)
+    if parquet is not None:
+        path = Path(folder) / f"{shard_id}.docs.parquet"
+        cols = pq.read_table(path).to_pydict()
+        cols.update(parquet)
+        pq.write_table(pa.table(cols), path)
+        manifest["docs_sha256"] = ps.sha256_file(path)
+    manifest_path.write_text(json.dumps(manifest))
+
+
+def all_bits(folder, shard_id="t-000000"):
+    shard = ps.open_shard(folder, shard_id)
+    return [int(b) for i in range(len(shard)) for b in shard.doc(i)[1]], [len(shard.doc(i)[1]) for i in range(len(shard))]
+
+
+def test_the_pair_reader_refuses_a_side_that_lost_all_its_targets_behind_the_writers_back(tmp_path):
+    write(tmp_path, pairs_to_docs([pair(0), pair(1)]))
+    bits, lengths = all_bits(tmp_path)
+    start = lengths[0]                                             # document 1, the rejected side of pair 0
+    bits[start:start + lengths[1]] = [0] * lengths[1]
+    retag(tmp_path, mask_bits=bits, parquet={"n_trained": [sum(bits[:lengths[0]]), 0, sum(bits[sum(lengths[:2]):sum(lengths[:3])]), sum(bits[sum(lengths[:3]):])]})
+    with pytest.raises(ps.ShardError, match="has a side with no target"):
+        list(ps.read_pairs(tmp_path))
+
+
+def test_the_prompt_reader_refuses_a_prompt_that_gained_a_target_even_when_the_counts_were_changed_to_match(tmp_path):
+    write(tmp_path, [ps.prompt_doc("a", [START, 30, 31, END]), ps.prompt_doc("b", [START, 32, END])], role="rl_prompts")
+    bits, lengths = all_bits(tmp_path)
+    bits[2] = 1                                                    # a target inside the first prompt
+    retag(tmp_path, mask_bits=bits, parquet={"n_trained": [1, 0]})
+    with pytest.raises(ps.ShardError, match="not an untrained RL prompt"):
+        list(ps.read_prompts(tmp_path))
 
 
 # ---------------------------------------------------------------- RL prompts

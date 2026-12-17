@@ -242,7 +242,9 @@ def _plan(docs: Sequence[dict], shard_role: str, vocab_size: int, allowed: set[i
 def write_shard(out_dir, shard_id: str, docs: Sequence[dict], *, role: str, tokenizer_sha256: str, vocab_size: int, eos_id: int,
                 allowed_special_ids: Sequence[int], special_ids: Sequence[int], dictionary_sha256: str | None = None,
                 encoder_sha256: str | None = None, record_schema: str = "sft-record-v1", max_tokens: int = 1 << 26) -> dict:
-    """Write one shard. Returns the manifest. Documents that cannot be written are listed with a reason (`left_out`), never dropped silently:
+    """Write one shard. `role` is the shard's role (`sft`, `rl_prompts` or `dpo_pairs`), or one of the single-side names of #2101 (`rl_prompt`, which gives
+    `rl_prompts`; `dpo_chosen` and `dpo_rejected`, which keep their name). A `dpo_pairs` shard takes the documents of `pair_docs` (chosen then rejected, in pairs); an
+    `rl_prompts` shard takes those of `prompt_doc`. Returns the manifest. Documents that cannot be written are listed with a reason (`left_out`), never dropped silently:
     `records_in == documents + len(left_out)` is checked before anything is renamed into place, and the finished shard is re-read and compared with the source rows (`check_shard`) before this returns; a shard that fails is removed. Each `left_out` entry carries the source row's `index`. `special_ids` is every special id of the dictionary; the ones not in `allowed_special_ids` may not occur in a document. A document gets one terminal EOS (the
     record's own when its last id is the EOS, else appended with mask 0); the first token of every document has mask bit 0."""
     import pyarrow as pa

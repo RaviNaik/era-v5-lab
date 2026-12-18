@@ -104,12 +104,13 @@ def test_the_length_count_is_the_at_cap_share_of_completion_length_stats_on_rand
 def test_the_totals_add_the_steps_up_and_give_each_endings_share():
     steps = [{"n": 4, "stop:9": 2, "stop:10": 1, "length": 1, "other": 0}, {"n": 6, "stop:9": 3, "stop:10": 0, "length": 2, "other": 1}]
     got = total_completion_ends(steps)
-    assert {k: v for k, v in got.items() if k != "share"} == {"n": 10, "stop:9": 5, "stop:10": 1, "length": 3, "other": 1}
-    assert got["share"] == {"stop:9": 0.5, "stop:10": 0.1, "length": 0.3, "other": 0.1}
+    assert {k: v for k, v in got.items() if k != "share"} == {"n": 10, "stop:9": 5, "stop:10": 1, "length": 3, "other": 1, "steps_counted": 2}
+    assert got["share"] == {"stop:9": 0.5, "stop:10": 0.1, "length": 0.3, "other": 0.1}       # steps_counted is not an ending: it has no share
     one = total_completion_ends([{"n": 1, "stop:9": 1, "length": 0, "other": 0}])
-    assert one["share"] == {"stop:9": 1.0, "length": 0.0, "other": 0.0}                              # a single row: its share is the whole
+    assert one["share"] == {"stop:9": 1.0, "length": 0.0, "other": 0.0} and one["steps_counted"] == 1   # a single row: its share is the whole
     assert total_completion_ends([]) == {"share": {}}
-    assert total_completion_ends([{"n": 0, "stop:9": 0, "length": 0, "other": 0}])["share"] == {}
+    empty_step = total_completion_ends([{"n": 0, "stop:9": 0, "length": 0, "other": 0}])
+    assert empty_step["share"] == {} and empty_step["steps_counted"] == 1                           # a step with no rows is still a step that was counted
 
 
 def test_a_real_run_writes_the_counts_into_every_step_record_and_the_totals_into_the_summary(monkeypatch, tmp_path):
@@ -130,8 +131,9 @@ def test_a_real_run_writes_the_counts_into_every_step_record_and_the_totals_into
         assert {"length", "other"} <= set(ends)
     total = s["completion_ends"]
     assert total["n"] == sum(r["completion_ends"]["n"] for r in recs) == 24
-    for key in (k for k in total if k not in ("n", "share")):
+    for key in (k for k in total if k not in ("n", "share", "steps_counted")):
         assert total[key] == sum(r["completion_ends"][key] for r in recs), key
+    assert total["steps_counted"] == len(recs) == s["steps"] == 2                                  # every step carries the counts: nothing is partial
     assert total["share"] and abs(sum(total["share"].values()) - 1.0) < 1e-5
     assert json.loads((tmp_path / "ends" / "summary.json").read_text())["completion_ends"] == total
     # the counts use the same stop set as the length statistics of the same step (the set the sampler stopped on), and its ids are the keys

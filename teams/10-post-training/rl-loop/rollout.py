@@ -129,13 +129,17 @@ def completion_end_counts(rollouts: list[Rollout], max_new: int, eos_id=None) ->
 
 
 def total_completion_ends(per_step: list[dict]) -> dict:
-    """The per-step counts of `completion_end_counts` added up over a run, and each ending's share of the rows (`share`, 6 decimals)."""
+    """The per-step counts of `completion_end_counts` added up over a run, and each ending's share of the rows (`share`, 6 decimals), with
+    `steps_counted`: how many step records were added up (#2314 review). It is below the run's `steps` when some step records carry no counts, for
+    example a run that resumed from records written before the counts existed: the totals then cover those steps only, and the report shows it.
+    No step records gives `{"share": {}}` as before."""
     total: dict = {}
     for counts in per_step:
         for key, value in counts.items():
             total[key] = total.get(key, 0) + int(value)
     n = total.get("n", 0)
-    return {**total, "share": {k: round(v / n, 6) for k, v in total.items() if k != "n"} if n else {}}
+    share = {k: round(v / n, 6) for k, v in total.items() if k != "n"} if n else {}
+    return {**total, "steps_counted": len(per_step), "share": share} if per_step else {"share": share}
 
 
 class PolicySampler:

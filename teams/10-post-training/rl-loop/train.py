@@ -91,7 +91,8 @@ Lab 5 guards (#201, #204, #207), all off or diagnostic-only unless set, so exist
                    kept groups) on every step with an update
     completion_length  every row: rollout.completion_length_stats of the step's training rollouts (one host transfer)
     completion_ends    every row: rollout.completion_end_counts of the step's training rollouts: rows that ended on each declared stop id, at the
-                       length limit, or otherwise (#2295); the run summary adds them up with each share
+                       length limit, or otherwise (#2295); the run summary adds them up with each share and `steps_counted`, the number of
+                       step records added up (below `steps` when a resume had records without the counts)
     route_replay   default false (absent from the state identity unless true). Team 5 models only (model.kind team5 or
                    team5_adapter; sampler policy, g5_batch or quant): the update forward of every PPO epoch runs the routes
                    the rollout's model chose (team5_route_replay.py, R3), chunk by chunk with each chunk's backward inside

@@ -768,7 +768,7 @@ def test_report_carries_the_completion_end_counts_of_the_trainer_summary(tmp_pat
     import train
 
     a = _report_inputs(tmp_path)
-    ends = {"n": 40, "stop:9": 30, "stop:10": 2, "length": 6, "other": 2,
+    ends = {"n": 40, "stop:9": 30, "stop:10": 2, "length": 6, "other": 2, "steps_counted": 10,
             "share": {"stop:9": 0.75, "stop:10": 0.05, "length": 0.15, "other": 0.05}}
     summary = {"heldout_change": {"diff": 0.5, "ci_low": 0.1}, "heldout_curve": [[0, 0.0], [10, 0.5]],
                "objective": {"steps_with_optimizer_update": 10}, "completion_ends": ends}
@@ -777,6 +777,7 @@ def test_report_carries_the_completion_end_counts_of_the_trainer_summary(tmp_pat
     result = job.rl_step(a, tmp_path, None, None, 1234.0, 64)
     assert result["completion_ends"] == ends
     assert json.loads((tmp_path / "report.json").read_text())["completion_ends"] == ends
+    assert json.loads((tmp_path / "report.json").read_text())["completion_ends"]["steps_counted"] == 10      # a partial total is visible in the report
 
 
 def test_report_of_a_summary_without_counts_has_none_and_does_not_fail(tmp_path, monkeypatch):

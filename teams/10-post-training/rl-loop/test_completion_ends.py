@@ -140,3 +140,17 @@ def test_a_real_run_writes_the_counts_into_every_step_record_and_the_totals_into
     assert seen["ends"] == seen["len"] and len(seen["ends"]) == 2 and seen["ends"][0] is not None
     for r in recs:
         assert {k for k in r["completion_ends"] if k.startswith("stop:")} == {f"stop:{i}" for i in train.rollout.stop_set(seen["ends"][0])}
+
+
+def test_records_without_the_counts_make_the_total_partial_and_steps_counted_says_so(monkeypatch, tmp_path):
+    # a resume from records written before the counts existed: the first step record has no completion_ends. train.py adds up only the records that
+    # carry it (the same expression as its summary), so the total covers 2 of the run's 3 steps, and steps_counted shows that next to `steps`.
+    import test_rl_loop as base
+
+    s, _, recs, _ = base._run(monkeypatch, tmp_path, "partial", {base.ALL_PASS: [1, 1, 1, 1], base.ALL_FAIL: [0, 0, 0, 0], base.MIXED: [0, 1, 0, 1]}, steps=3)
+    assert len(recs) == s["steps"] == 3 and s["completion_ends"]["steps_counted"] == 3
+    del recs[0]["completion_ends"]
+    partial = total_completion_ends([r["completion_ends"] for r in recs if "completion_ends" in r])
+    assert partial["steps_counted"] == 2 < s["steps"]
+    assert partial["n"] == recs[1]["completion_ends"]["n"] + recs[2]["completion_ends"]["n"] == s["completion_ends"]["n"] - 12
+    assert "steps_counted" not in partial["share"]
